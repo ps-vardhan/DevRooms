@@ -1,9 +1,7 @@
 import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
-import validator from 'validator';
 
-// 1. Define Schema
 const userInfo = new mongoose.Schema({
     firstName: {
         type: String,
@@ -26,12 +24,12 @@ const userInfo = new mongoose.Schema({
     },
     password: {
         type: String,
-        required: true
+        required: true,
+        select: false
     },
-    role: {
-        type: String,
-        enum: ['student', 'teacher'],
-        default: 'student'
+    tokenVersion: {
+        type: Number,
+        default: 0
     },
     avatarUrl: {
         type: String,
@@ -52,7 +50,12 @@ const userInfo = new mongoose.Schema({
     timestamps: true
 });
 
-// 2. Attach Methods
+userInfo.pre('save', function () {
+    if (!this.isNew && this.isModified('password')) {
+        this.tokenVersion += 1;
+    }
+});
+
 userInfo.methods.getJWT = async function () {
     const user = this;
     const jwtSecret = process.env.JWT_SECRET;
@@ -60,9 +63,9 @@ userInfo.methods.getJWT = async function () {
         throw new Error("FATAL: JWT_SECRET environment variable is not defined!");
     }
     const token = jwt.sign(
-        { _id: user._id },
+        { _id: user._id, tokenVersion: user.tokenVersion },
         jwtSecret,
-        { expiresIn: '7d' }
+        { expiresIn: '7d', algorithm: 'HS256' }
     );
     return token;
 };
@@ -71,23 +74,6 @@ userInfo.methods.validatePassword = async function (userPassword) {
     const user = this;
     const passwordHash = user.password;
     return await bcrypt.compare(userPassword, passwordHash);
-};
-
-// 3. Validation Helper
-export const validateSignUpData = (req) => {
-    const { firstName, emailId, password } = req.body;
-
-    if (!firstName || firstName.trim().length < 2 || firstName.trim().length > 30) {
-        throw new Error("First name must be between 2 and 30 characters.");
-    }
-    
-    if (!emailId || !validator.isEmail(emailId)) {
-        throw new Error("Please enter a valid email address.");
-    }
-
-    if (!password || password.length < 6) {
-        throw new Error("Password must be at least 6 characters long.");
-    }
 };
 
 const User = mongoose.model('User', userInfo);

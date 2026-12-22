@@ -16,6 +16,22 @@ const roomSchema = new mongoose.Schema({
         ref: 'User',
         required: true
     },
+    participants: [{
+        userId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'User',
+            required: true
+        },
+        role: {
+            type: String,
+            enum: ['host', 'student'],
+            required: true
+        },
+        joinedAt: {
+            type: Date,
+            default: Date.now
+        }
+    }],
     problem: {
         type: String,
         default: ''

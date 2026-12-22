@@ -2,21 +2,24 @@ import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
 import http from 'http';
 import mongoose from 'mongoose';
-import { WebSocketServer } from 'ws';
-import { setupWSConnection } from 'y-websocket/bin/utils';
+import { Hocuspocus } from '@hocuspocus/server';
+import crossws from 'crossws/adapters/node';
+import * as Y from 'yjs';
 import Room from './models/Room.js';
+import { loginIpEmailLimiter, progressiveLoginDelay, signupLimiter } from './middleware/authRateLimit.js';
+import { createRoomAuthenticator } from './hocuspocusAuth.js';
 import { authRouter } from './routes/auth.js';
 import roomsRouter from './routes/rooms.js';
+import { getAllowedOrigins, isAllowedOrigin } from './security.js';
 import net from 'net';
 
 dotenv.config();
 
 // Ensure critical environment variables are defined
-if (!process.env.JWT_SECRET) {
-    console.error("FATAL ERROR: JWT_SECRET is not defined in environment variables.");
+if (!process.env.JWT_SECRET || Buffer.byteLength(process.env.JWT_SECRET, 'utf8') < 32) {
+    console.error("FATAL ERROR: JWT_SECRET must contain at least 32 bytes of random data.");
     process.exit(1);
 }
 
@@ -27,13 +30,20 @@ if (!process.env.MONGODB_URI) {
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
+if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0) {
+    console.error("FATAL ERROR: TRUST_PROXY_HOPS must be a non-negative integer.");
+    process.exit(1);
+}
+app.set('trust proxy', trustProxyHops);
+const allowedOrigins = getAllowedOrigins();
 
 // Create HTTP server wrapping Express
 const server = http.createServer(app);
 
 // Enable CORS for frontend
 app.use(cors({
-    origin: ['http://localhost:5173', 'http://127.0.0.1:5173'],
+    origin: [...allowedOrigins],
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization']
@@ -45,15 +55,13 @@ const csrfCheck = (req, res, next) => {
     if (stateChangingMethods.includes(req.method)) {
         const origin = req.headers.origin;
         const referer = req.headers.referer;
-        const allowedOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-
         let isValid;
         if (origin) {
-            isValid = allowedOrigins.includes(origin);
+            isValid = isAllowedOrigin(origin);
         } else if (referer) {
             try {
                 const refererUrl = new URL(referer);
-                isValid = allowedOrigins.includes(refererUrl.origin);
+                isValid = isAllowedOrigin(refererUrl.origin);
             } catch {
                 isValid = false;
             }
@@ -72,16 +80,8 @@ app.use(csrfCheck);
 app.use(express.json());
 app.use(cookieParser());
 
-// Rate limiting for login endpoint: max 5 attempts per 15 minutes
-const loginLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 50,
-    message: { message: "Too many login attempts, please try again after 15 minutes." },
-    standardHeaders: true,
-    legacyHeaders: false,
-});
-
-app.use('/api/login', loginLimiter);
+app.use('/api/login', loginIpEmailLimiter, progressiveLoginDelay);
+app.use('/api/signup', signupLimiter);
 
 // Mount the routes
 app.use('/api', authRouter);
@@ -92,110 +92,152 @@ app.get('/api/health', (req, res) => {
     res.status(200).json({ status: 'OK', message: 'Auth server running' });
 });
 
-// Setup WebSocket Server for Yjs
-const wss = new WebSocketServer({ noServer: true });
 const roomTerminationTimers = new Map();
+const usedTickets = new Map();
+const roomSnapshots = new Map();
+const activePeers = new Set();
+const peerMetadata = new WeakMap();
+const clientConnections = new WeakMap();
 
-wss.on('connection', (ws, req) => {
-    // Store the room name on the WebSocket object to filter target drops later
-    try {
-        const url = new URL(req.url, `http://${req.headers.host}`);
-        ws.roomName = url.pathname.split('/').pop(); // e.g. room-UUID-shared
-    } catch (err) {
-        console.error("Error setting roomName on ws client:", err);
+const hasActiveRoomPeer = (roomId, excludedPeer) =>
+    [...activePeers].some((peer) =>
+        peer !== excludedPeer && peerMetadata.get(peer)?.roomId === roomId
+    );
+
+const clearRoomTerminationTimer = (roomId) => {
+    const timer = roomTerminationTimers.get(roomId);
+    if (timer) {
+        clearTimeout(timer);
+        roomTerminationTimers.delete(roomId);
     }
+};
 
-    if (ws.roomName) {
-        const roomId = ws.roomName.replace('room-', '').replace('-shared', '');
-        if (roomTerminationTimers.has(roomId)) {
-            console.log(`User reconnected to room ${roomId}. Cancelling 3-minute termination timer.`);
-            clearTimeout(roomTerminationTimers.get(roomId));
-            roomTerminationTimers.delete(roomId);
-        }
-    }
+const startRoomTerminationTimer = (roomId) => {
+    if (roomTerminationTimers.has(roomId)) return;
 
-    setupWSConnection(ws, req, { gc: true });
+    console.log(`Room ${roomId} has 0 users. Starting 3-minute termination timer.`);
+    const timer = setTimeout(async () => {
+        try {
+            if (hasActiveRoomPeer(roomId)) return;
 
-    ws.on('close', async () => {
-        const targetRoom = ws.roomName;
-        if (!targetRoom) return;
-
-        // Check if there are any other active connections to the same room
-        let activeCount = 0;
-        for (const client of wss.clients) {
-            if (client.roomName === targetRoom && client.readyState === 1 /* OPEN */) {
-                activeCount++;
+            const room = await Room.findOne({ roomId });
+            if (room && room.status !== 'finished') {
+                room.status = 'finished';
+                await room.save();
+                console.log(`Room ${roomId} has been automatically terminated after 3 minutes of inactivity.`);
+                global.terminateRoomSockets(roomId);
+            }
+        } catch (err) {
+            console.error(`Error automatically terminating room ${roomId}:`, err);
+        } finally {
+            if (roomTerminationTimers.get(roomId) === timer) {
+                roomTerminationTimers.delete(roomId);
             }
         }
+    }, 3 * 60 * 1000);
+    roomTerminationTimers.set(roomId, timer);
+};
 
-        console.log(`Client disconnected from ${targetRoom}. Active clients remaining: ${activeCount}`);
-
-        if (activeCount === 0) {
-            const roomId = targetRoom.replace('room-', '').replace('-shared', '');
-            console.log(`Room ${roomId} has 0 users. Starting 3-minute termination timer.`);
-
-            const timer = setTimeout(async () => {
-                try {
-                    const room = await Room.findOne({ roomId });
-                    if (room && room.status !== 'finished') {
-                        room.status = 'finished';
-                        await room.save();
-                        console.log(`Room ${roomId} has been automatically terminated after 3 minutes of inactivity.`);
-
-                        global.terminateRoomSockets(roomId);
-                    }
-                } catch (err) {
-                    console.error(`Error automatically terminating room ${roomId}:`, err);
-                } finally {
-                    roomTerminationTimers.delete(roomId);
-                }
-            }, 3 * 60 * 1000); // 3 minutes
-
-            roomTerminationTimers.set(roomId, timer);
+const hocuspocus = new Hocuspocus({
+    timeout: 60 * 1000,
+    authenticationTimeout: 60 * 1000,
+    maxUnauthenticatedQueueSize: 5 * 1024 * 1024,
+    maxUnauthenticatedQueueMessages: 1000,
+    maxPendingDocuments: 100,
+    async onLoadDocument({ documentName, document }) {
+        const snapshot = roomSnapshots.get(documentName);
+        if (snapshot) {
+            Y.applyUpdate(document, snapshot);
         }
-    });
+    },
+    async onStoreDocument({ documentName, document }) {
+        roomSnapshots.set(documentName, Y.encodeStateAsUpdate(document));
+    },
+    onAuthenticate: createRoomAuthenticator({
+        usedTickets,
+        peerMetadata,
+        onRoomAuthenticated: clearRoomTerminationTimer
+    })
 });
 
-// Helper function to close all client sockets when a room is terminated
+const websocketAdapter = crossws({
+    hooks: {
+        open(peer) {
+            activePeers.add(peer);
+            const clientConnection = hocuspocus.handleConnection(
+                peer.websocket,
+                peer.request,
+                { peer }
+            );
+            clientConnections.set(peer, clientConnection);
+            peer.websocket.on?.('pong', () => clientConnection.touch());
+        },
+        message(peer, message) {
+            clientConnections.get(peer)?.handleMessage(message.uint8Array());
+        },
+        close(peer, event) {
+            clientConnections.get(peer)?.handleClose({
+                code: event.code,
+                reason: event.reason
+            });
+            clientConnections.delete(peer);
+            const metadata = peerMetadata.get(peer);
+            peerMetadata.delete(peer);
+            activePeers.delete(peer);
+
+            if (metadata && !hasActiveRoomPeer(metadata.roomId)) {
+                startRoomTerminationTimer(metadata.roomId);
+            }
+        },
+        error(peer, error) {
+            console.error(`Hocuspocus WebSocket error for peer ${peer.id}:`, error);
+        }
+    }
+});
+
 global.terminateRoomSockets = (roomId) => {
-    const targetRoom = `room-${roomId}-shared`;
-    console.log(`Closing WebSocket connections for terminated room: ${targetRoom}`);
-    for (const client of wss.clients) {
-        if (client.roomName === targetRoom) {
-            client.close();
+    console.log(`Closing Hocuspocus connections for room ${roomId}.`);
+    for (const peer of activePeers) {
+        if (peerMetadata.get(peer)?.roomId === roomId) {
+            peer.close(1000, 'Room finished');
         }
     }
 };
 
-// Handle HTTP upgrades for WebSocket connections
-server.on('upgrade', async (request, socket, head) => {
-    const url = new URL(request.url, `http://${request.headers.host}`);
-    const pathname = url.pathname;
-
-    if (pathname.startsWith('/yjs')) {
-        // Extract roomId to check if it's already terminated (finished) in MongoDB
-        const match = pathname.match(/\/yjs\/room-([a-zA-Z0-9-]+)-shared/);
-        if (match) {
-            const roomId = match[1];
-            try {
-                const room = await Room.findOne({ roomId });
-                if (room && room.status === 'finished') {
-                    console.log(`Upgrade rejected: Room ${roomId} is finished.`);
-                    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-                    socket.destroy();
-                    return;
-                }
-            } catch (err) {
-                console.error("Error checking room status on WebSocket upgrade:", err);
-            }
+global.terminateUserSockets = (userId) => {
+    for (const peer of activePeers) {
+        if (peerMetadata.get(peer)?.userId === userId.toString()) {
+            peer.close(1000, 'Session revoked');
         }
-
-        wss.handleUpgrade(request, socket, head, (ws) => {
-            wss.emit('connection', ws, request);
-        });
-    } else {
-        socket.destroy();
     }
+};
+
+const rejectUpgrade = (socket, statusCode, statusText) => {
+    if (!socket.destroyed) {
+        socket.end(`HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\n\r\n`);
+    }
+};
+
+server.on('upgrade', (request, socket, head) => {
+    let url;
+    try {
+        url = new URL(request.url, `http://${request.headers.host}`);
+    } catch {
+        return rejectUpgrade(socket, 400, 'Bad Request');
+    }
+
+    if (!isAllowedOrigin(request.headers.origin)) {
+        return rejectUpgrade(socket, 403, 'Forbidden');
+    }
+
+    if (url.pathname !== '/yjs') {
+        return rejectUpgrade(socket, 404, 'Not Found');
+    }
+
+    websocketAdapter.handleUpgrade(request, socket, head).catch((err) => {
+        console.error("Hocuspocus WebSocket upgrade failed:", err);
+        rejectUpgrade(socket, 503, 'Service Unavailable');
+    });
 });
 
 const findAvailablePort = (startPort) => {
@@ -221,7 +263,7 @@ const findAvailablePort = (startPort) => {
 // Connect to MongoDB
 const mongoURI = process.env.MONGODB_URI;
 
-console.log(`Attempting to connect to MongoDB at: ${mongoURI}`);
+console.log('Attempting to connect to MongoDB.');
 
 mongoose.connect(mongoURI)
     .then(async () => {
@@ -233,7 +275,7 @@ mongoose.connect(mongoURI)
         });
     })
     .catch((err) => {
-        console.error('MongoDB connection error:', err.message);
+        console.error('MongoDB connection error:', err.name);
         console.error('Process exiting due to MongoDB connection failure (fallback disabled).');
         process.exit(1);
     });

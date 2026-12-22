@@ -1,8 +1,9 @@
 import express from 'express';
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import Room from '../models/Room.js';
-import { userAuth, requireRole } from '../middleware/auth.js';
+import { userAuth, requireRoomHost } from '../middleware/auth.js';
 
 const roomsRouter = express.Router();
 
@@ -48,7 +49,7 @@ roomsRouter.post('/', userAuth, async (req, res) => {
 });
 
 // 2. GET / - List all rooms (excluding deleted ones)
-roomsRouter.get('/', async (req, res) => {
+roomsRouter.get('/', userAuth, async (req, res) => {
     try {
         const rooms = await Room.find({ isDeleted: { $ne: true } })
             .populate('hostId', 'firstName lastName')
@@ -57,6 +58,57 @@ roomsRouter.get('/', async (req, res) => {
         res.status(200).json({ data: rooms });
     } catch (err) {
         res.status(500).json({ message: "Error fetching rooms", error: err.message });
+    }
+});
+
+roomsRouter.post('/:roomId/ticket', userAuth, async (req, res) => {
+    try {
+        const { roomId } = req.params;
+        const room = await Room.findOne({ roomId, isDeleted: { $ne: true } });
+        if (!room) {
+            return res.status(404).json({ message: "Room not found." });
+        }
+        if (room.status === 'finished') {
+            return res.status(409).json({ message: "This room has finished." });
+        }
+
+        const role = room.hostId.toString() === req.user._id.toString() ? 'host' : 'student';
+        const participant = room.participants.find(
+            (entry) => entry.userId.toString() === req.user._id.toString()
+        );
+        if (participant) {
+            participant.role = role;
+            participant.joinedAt = new Date();
+        } else {
+            room.participants.push({ userId: req.user._id, role });
+        }
+        await room.save();
+
+        const secret = process.env.JWT_SECRET;
+        if (!secret) {
+            throw new Error("JWT_SECRET environment variable is not defined.");
+        }
+
+        const ticket = jwt.sign(
+            {
+                type: 'websocket',
+                roomId,
+                role,
+                tokenVersion: req.user.tokenVersion
+            },
+            secret,
+            {
+                algorithm: 'HS256',
+                subject: req.user._id.toString(),
+                jwtid: crypto.randomUUID(),
+                expiresIn: '45s'
+            }
+        );
+
+        return res.status(200).json({ ticket, expiresIn: 45, role });
+    } catch (err) {
+        console.error("WebSocket ticket issuance failed:", err);
+        return res.status(500).json({ message: "Unable to join room." });
     }
 });
 
@@ -94,7 +146,7 @@ roomsRouter.get('/:roomId', userAuth, async (req, res) => {
 });
 
 // 4. POST /:roomId/problem - Update room problem description (Host only, Requires user auth)
-roomsRouter.post('/:roomId/problem', userAuth, requireRole('host'), async (req, res) => {
+roomsRouter.post('/:roomId/problem', userAuth, requireRoomHost(), async (req, res) => {
     try {
         const { problem } = req.body;
 
@@ -102,7 +154,7 @@ roomsRouter.post('/:roomId/problem', userAuth, requireRole('host'), async (req, 
             return res.status(400).json({ message: "Problem description is required." });
         }
 
-        const room = req.room; // Loaded by requireRole('host')
+        const room = req.room; // Loaded by requireRoomHost
         room.problem = problem;
         room.status = 'active'; // Set room status to active when a problem is pushed
         await room.save();
@@ -133,6 +185,9 @@ roomsRouter.post('/:roomId/leave', userAuth, async (req, res) => {
         // If host leaves, terminate the room (status = finished)
         if (room.hostId.toString() === req.user._id.toString()) {
             room.status = 'finished';
+            room.participants = room.participants.filter(
+                (participant) => participant.userId.toString() !== req.user._id.toString()
+            );
             await room.save();
 
             // Disconnect all WebSocket clients for this room
@@ -147,6 +202,11 @@ roomsRouter.post('/:roomId/leave', userAuth, async (req, res) => {
             });
         }
 
+        room.participants = room.participants.filter(
+            (participant) => participant.userId.toString() !== req.user._id.toString()
+        );
+        await room.save();
+
         res.status(200).json({
             message: "Learner left room.",
             terminated: false
@@ -157,9 +217,9 @@ roomsRouter.post('/:roomId/leave', userAuth, async (req, res) => {
 });
 
 // 6. DELETE /:roomId - Delete room (Host only, soft-delete, Requires user auth)
-roomsRouter.delete('/:roomId', userAuth, requireRole('host'), async (req, res) => {
+roomsRouter.delete('/:roomId', userAuth, requireRoomHost(), async (req, res) => {
     try {
-        const room = req.room; // Loaded by requireRole('host')
+        const room = req.room; // Loaded by requireRoomHost
         room.isDeleted = true;
         await room.save();
 
