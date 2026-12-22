@@ -188,7 +188,7 @@ function App() {
   return (
     <div className="auth-page-wrapper">
       <div className="spline-wrapper">
-        <spline-viewer url="https://prod.spline.design/hQiAsHIDku6nuTdW/scene.splinecode"></spline-viewer>
+        <spline-viewer url="https://prod.spline.design/vXJGfI8PvRdNKeEx/scene.splinecode"></spline-viewer>
       </div>
       
       <div className="auth-form-side">
@@ -302,8 +302,10 @@ function App() {
                   className="form-input"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
+                  minLength={15}
+                  maxLength={72}
                   required
-                  placeholder="Minimum 6 characters"
+                  placeholder="At least 15 characters"
                 />
               </div>
 
