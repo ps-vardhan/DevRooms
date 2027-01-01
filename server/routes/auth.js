@@ -1,18 +1,26 @@
-import express from 'express';
 import bcrypt from 'bcrypt';
-import User from '../models/User.js';
-import { userAuth } from '../middleware/auth.js';
+import express from 'express';
 import { z } from 'zod';
+import { userAuth } from '../middleware/auth.js';
+import User from '../models/User.js';
 
 export const authRouter = express.Router();
 
 const signupSchema = z.object({
-    firstName: z.string().trim().min(2, "First name must be between 2 and 30 characters.").max(30, "First name must be between 2 and 30 characters."),
-    lastName: z.string().trim().max(30).optional(),
-    emailId: z.string().trim().email("Please enter a valid email address.").transform((email) => email.toLowerCase()),
-    password: z.string()
-        .refine((password) => [...password].length >= 15, "Password must be at least 15 characters long.")
-        .refine((password) => Buffer.byteLength(password, 'utf8') <= 72, "Password must be no more than 72 bytes.")
+    name: z
+        .string()
+        .trim()
+        .min(3, "Name must be 3 chars long.")
+        .max(50, "Name can't exceed 50 chars."),
+    emailId: z
+        .string()
+        .trim()
+        .email("Please enter a valid email.")
+        .transform((email) => email.toLowerCase()),
+    password: z
+        .string()
+        .refine((password) => [...password].length >= 15, "Password must be 15 chars long.")
+        .refine((password) => Buffer.byteLength(password, 'utf8') <= 72, "Password must not exceed 72 bytes.")
 });
 
 const loginSchema = z.object({
@@ -37,19 +45,17 @@ authRouter.post('/signup', async (req, res) => {
     }
 
     try {
-        const { firstName, lastName, emailId, password } = validation.data;
+        const { name, emailId, password } = validation.data;
         const existingUser = await User.findOne({ emailId });
         if (existingUser) {
-            return res.status(409).json({ message: "User already exists with this email!" });
+            return res.status(409).json({ message: "User already exists!" });
         }
 
         const passwordHash = await bcrypt.hash(password, 12);
         const savedUser = await new User({
-            firstName,
-            lastName: lastName || undefined,
+            name,
             emailId,
             password: passwordHash,
-            avatarUrl: ''
         }).save();
 
         const token = await savedUser.getJWT();
@@ -62,17 +68,16 @@ authRouter.post('/signup', async (req, res) => {
             message: "User registered successfully!",
             data: {
                 _id: savedUser._id,
-                firstName: savedUser.firstName,
-                lastName: savedUser.lastName,
+                name: savedUser.name,
                 emailId: savedUser.emailId,
-                avatarUrl: '',
-                displayName: ''
+                avatarUrl: savedUser.avatarUrl,
+                displayName: savedUser.displayName
             }
         });
     } catch (err) {
         console.error("Signup failed:", err);
         if (err?.code === 11000) {
-            return res.status(409).json({ message: "Unable to create an account with those details." });
+            return res.status(409).json({ message: "Error with the given details." });
         }
         return res.status(500).json({ message: "Unable to create account." });
     }
@@ -104,13 +109,13 @@ authRouter.post('/login', async (req, res) => {
         });
 
         return res.status(200).json({
-            message: "Logged in successfully!",
-            firstName: user.firstName,
-            lastName: user.lastName,
+            message: "Logged In!",
+            _id: user._id,
+            name: user.name || [user.firstName, user.lastName].filter(Boolean).join(' ').trim(),
             emailId: user.emailId,
             avatarUrl: user.avatarUrl || '',
             displayName: user.displayName || '',
-            _id: user._id
+
         });
     } catch (err) {
         console.error("Login failed:", err);
@@ -124,7 +129,7 @@ authRouter.post('/logout', userAuth, async (req, res) => {
         await req.user.save();
         global.terminateUserSockets?.(req.user._id.toString());
         res.clearCookie('token', cookieOptions());
-        return res.status(200).json({ message: "Logged out successfully!" });
+        return res.status(200).json({ message: "Logged Out!" });
     } catch (err) {
         console.error("Logout failed:", err);
         return res.status(500).json({ message: "Unable to log out." });
@@ -136,8 +141,7 @@ authRouter.get('/profile', userAuth, async (req, res) => {
         const user = req.user;
         return res.status(200).json({
             _id: user._id,
-            firstName: user.firstName,
-            lastName: user.lastName,
+            name: user.name,
             emailId: user.emailId,
             avatarUrl: user.avatarUrl || '',
             displayName: user.displayName || ''
@@ -158,12 +162,12 @@ authRouter.put('/profile', userAuth, async (req, res) => {
             }
             const trimmed = displayName.trim();
             if (trimmed !== '') {
-                if (trimmed.length < 2 || trimmed.length > 30) {
-                    return res.status(400).json({ message: "Display name must be between 2 and 30 characters." });
+                if (trimmed.length < 2 || trimmed.length > 50) {
+                    return res.status(400).json({ message: "Display name must be between 2 and 50 chars long." });
                 }
                 req.user.displayName = trimmed;
             } else {
-                req.user.displayName = '';
+                req.user.displayName = req.user.name;
             }
         }
 
@@ -177,11 +181,10 @@ authRouter.put('/profile', userAuth, async (req, res) => {
         const updatedUser = await req.user.save();
 
         return res.status(200).json({
-            message: "Profile updated successfully!",
+            message: "Profile Updated!",
             data: {
                 _id: updatedUser._id,
-                firstName: updatedUser.firstName,
-                lastName: updatedUser.lastName,
+                name: updatedUser.name,
                 emailId: updatedUser.emailId,
                 avatarUrl: updatedUser.avatarUrl || '',
                 displayName: updatedUser.displayName || ''
@@ -192,3 +195,6 @@ authRouter.put('/profile', userAuth, async (req, res) => {
         return res.status(500).json({ message: "Unable to update profile." });
     }
 });
+
+
+

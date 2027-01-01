@@ -60,7 +60,7 @@ export const progressiveLoginDelay = (req, res, next) => {
 };
 
 const rateLimitResponse = {
-    message: 'Too many attempts. Please try again later.'
+    message: 'Too many attempts. Please try later.'
 };
 
 export const loginIpEmailLimiter = rateLimit({

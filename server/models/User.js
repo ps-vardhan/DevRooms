@@ -1,30 +1,37 @@
-import mongoose from 'mongoose';
-import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
 
 const userInfo = new mongoose.Schema({
+    name: {
+        type: String,
+        required: [true, 'Name is required'],
+        trim: true,
+        minlength: [3, 'Name must be 3 chars long'],
+        maxlength: 30,
+    },
     firstName: {
         type: String,
-        required: true,
-        minlength: 2,
-        maxlength: 30
+        maxlength: 30,
     },
     lastName: {
         type: String,
-        required: false,
-        minlength: 2,
-        maxlength: 30
+        maxlength: 30,
     },
     emailId: {
         type: String,
-        required: true,
+        required: [true, 'Email is required'],
         unique: true,
         trim: true,
-        lowercase: true
+        lowercase: true,
+        match: [
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+            'Please provide valid email address',
+        ]
     },
     password: {
         type: String,
-        required: true,
+        required: [true, 'Password is required'],
         select: false
     },
     tokenVersion: {
@@ -37,20 +44,35 @@ const userInfo = new mongoose.Schema({
     },
     displayName: {
         type: String,
-        required: false,
-        validate: {
-            validator: function(v) {
-                return v === '' || (v.length >= 2 && v.length <= 30);
-            },
-            message: 'Display name must be between 2 and 30 characters.'
-        },
-        default: ''
-    }
+        trim: true,
+        maxlength: 50,
+        default: '',
+    },
 }, {
     timestamps: true
 });
 
+userInfo.pre('validate', function () {
+    if (!this.name) {
+        const legacyName = [this.firstName, this.lastName].filter(Boolean).join(' ').trim();
+        if (legacyName) this.name = legacyName;
+    }
+});
+
 userInfo.pre('save', function () {
+    if (this.isModified('name') && this.name) {
+        if (!this.displayName) {
+            this.displayName = this.name;
+        }
+
+        if (!this.avatarUrl || !this.avatarUrl.startsWith('http')) {
+            const words = this.name.trim().split(/\s+/);
+            this.avatarUrl =
+                words.length > 1
+                    ? (words[0][0] + words[words.length - 1][0]).toUpperCase()
+                    : this.name.slice(0, 2).toUpperCase();
+        }
+    }
     if (!this.isNew && this.isModified('password')) {
         this.tokenVersion += 1;
     }
@@ -60,7 +82,7 @@ userInfo.methods.getJWT = async function () {
     const user = this;
     const jwtSecret = process.env.JWT_SECRET;
     if (!jwtSecret) {
-        throw new Error("FATAL: JWT_SECRET environment variable is not defined!");
+        throw new Error("FATAL: JWT_SECRET env variable not defined!");
     }
     const token = jwt.sign(
         { _id: user._id, tokenVersion: user.tokenVersion },
@@ -72,9 +94,11 @@ userInfo.methods.getJWT = async function () {
 
 userInfo.methods.validatePassword = async function (userPassword) {
     const user = this;
-    const passwordHash = user.password;
-    return await bcrypt.compare(userPassword, passwordHash);
+    return await bcrypt.compare(userPassword, user.password);
 };
 
 const User = mongoose.model('User', userInfo);
 export default User;
+
+
+

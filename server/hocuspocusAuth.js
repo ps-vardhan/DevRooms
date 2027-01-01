@@ -1,5 +1,6 @@
 import Room from './models/Room.js';
 import User from './models/User.js';
+import { canvasWriters, kickedUsers } from './permissions.js';
 import { isTokenVersionCurrent, verifyAndConsumeWebSocketTicket } from './security.js';
 
 export const createRoomAuthenticator = ({
@@ -25,7 +26,7 @@ export const createRoomAuthenticator = ({
                 UserModel.findById(ticket.userId).select('_id tokenVersion')
             ]);
         } catch (error) {
-            console.error('Hocuspocus authentication lookup failed:', error);
+            console.error('Hocuspocus authentication failed:', error);
             throw new Error('Unable to verify room access.', { cause: error });
         }
 
@@ -33,10 +34,25 @@ export const createRoomAuthenticator = ({
             throw new Error('Room access denied.');
         }
 
+        const userIdStr = user._id.toString();
+        const isKickedInDB = [...(room.kickedUsers || []), ...(room.kickedUserIds || [])]
+            .some((id) => id.toString() === userIdStr);
+        if (isKickedInDB || kickedUsers.get(roomId)?.has(userIdStr)) {
+            throw new Error('You were removed.');
+        }
+
+        if (!canvasWriters.has(roomId)) {
+            const writers = new Set([room.hostId.toString()]);
+            if (room.allowStudentCanvas) {
+                room.participants.forEach((p) => writers.add(p.userId.toString()));
+            }
+            canvasWriters.set(roomId, writers);
+        }
+
         const isMember = room.participants.some(
-            (participant) => participant.userId.toString() === user._id.toString()
+            (participant) => participant.userId.toString() === userIdStr
         );
-        const role = room.hostId.toString() === user._id.toString() ? 'host' : 'student';
+        const role = room.hostId.toString() === userIdStr ? 'teacher' : 'student';
         if (
             !isMember ||
             !isTokenVersionCurrent(ticket.tokenVersion, user.tokenVersion) ||
@@ -45,20 +61,24 @@ export const createRoomAuthenticator = ({
             throw new Error('Room access denied.');
         }
         if (!context?.peer) {
-            throw new Error('Missing WebSocket connection context.');
+            throw new Error('Missing WebSocket connection.');
         }
 
-        connectionConfig.readOnly = role === 'student';
+        connectionConfig.readOnly = false;
         peerMetadata.set(context.peer, {
-            userId: user._id.toString(),
+            userId: userIdStr,
             roomId,
             role
         });
         onRoomAuthenticated?.(roomId);
 
-        return { userId: user._id.toString(), roomId, role };
+        return { userId: userIdStr, roomId, role };
     } catch (error) {
         context?.peer?.close(1008, 'Authentication failed');
         throw error;
     }
 };
+
+
+
+
