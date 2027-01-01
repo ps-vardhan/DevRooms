@@ -2,7 +2,6 @@ import babel from '@rolldown/plugin-babel'
 import react, { reactCompilerPreset } from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
-// https://vite.dev/config/
 export default defineConfig({
   plugins: [
     react(),
@@ -11,9 +10,33 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': {
-        target: 'http://localhost:5000',
+        target: 'http:
         changeOrigin: true,
         secure: false,
+      },
+      '/yjs': {
+        target: 'http:
+        changeOrigin: true,
+        ws: true,
+        configure: (proxy) => {
+          proxy.on('error', (err) => {
+            if (err.code !== 'ECONNABORTED' && err.code !== 'ECONNRESET') {
+              console.error('[vite] /yjs proxy error:', err.message);
+            }
+          });
+        },
+      },
+      '/socket.io': {
+        target: 'http:
+        changeOrigin: true,
+        ws: true,
+        configure: (proxy) => {
+          proxy.on('error', (err) => {
+            if (err.code !== 'ECONNABORTED' && err.code !== 'ECONNRESET') {
+              console.error('[vite] /socket.io proxy error:', err.message);
+            }
+          });
+        },
       }
     }
   }
