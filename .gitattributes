@@ -1,0 +1,2 @@
+﻿*.js filter=strip-comments
+*.java filter=strip-comments
