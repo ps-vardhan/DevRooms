@@ -1,14 +1,14 @@
 import jwt from 'jsonwebtoken';
 
-const defaultOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const defaultOrigins = ['http:
 
 export const getAllowedOrigins = () => {
     const configuredOrigins = process.env.CLIENT_ORIGINS;
     const origins = configuredOrigins
-        ? configuredOrigins.split(',')
+        ? configuredOrigins.split(',').map((origin) => origin.trim()).filter(Boolean)
         : defaultOrigins;
 
-    return new Set(origins.map((origin) => new URL(origin.trim()).origin));
+    return new Set(origins.map((origin) => new URL(origin).origin));
 };
 
 export const isAllowedOrigin = (origin) =>
@@ -41,7 +41,7 @@ export const verifyAndConsumeWebSocketTicket = (
         typeof claims === 'string' ||
         claims.type !== 'websocket' ||
         claims.roomId !== roomId ||
-        !['host', 'student'].includes(claims.role) ||
+        !['teacher', 'host', 'student'].includes(claims.role) ||
         typeof claims.sub !== 'string' ||
         typeof claims.jti !== 'string' ||
         typeof claims.exp !== 'number'
@@ -56,7 +56,7 @@ export const verifyAndConsumeWebSocketTicket = (
     }
 
     if (usedTickets.has(claims.jti)) {
-        throw new Error('WebSocket ticket has already been used.');
+        throw new Error('WebSocket ticket has been used.');
     }
 
     usedTickets.set(claims.jti, claims.exp * 1000);
@@ -66,3 +66,7 @@ export const verifyAndConsumeWebSocketTicket = (
         tokenVersion: claims.tokenVersion
     };
 };
+
+
+
+
